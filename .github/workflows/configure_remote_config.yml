@@ -1,0 +1,67 @@
+name: One-Time Update App Remote Config (google.json & 218.json)
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "Config JSON filename in Spaces appy/ folder (both updates google.json + 218.json together)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - google.json
+          - 218.json
+      rates_api_priority:
+        description: "Primary rates source ('primary' = Spaces CDN first, 'fallback' = bullions.co.in first)"
+        required: true
+        default: "primary"
+        type: choice
+        options:
+          - primary
+          - fallback
+      switch_full_bullions_base:
+        description: "Also switch ALL Cities, States, Countries & FX mirror to Spaces (auto-verified before saving)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  update-remote-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check required DigitalOcean Spaces secrets
+        env:
+          HAS_KEY: ${{ secrets.SPACES_KEY != '' }}
+          HAS_SECRET: ${{ secrets.SPACES_SECRET != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ] || [ "$HAS_SECRET" != "true" ]; then
+            echo "::error::Missing SPACES_KEY or SPACES_SECRET in GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Backup and safely update remote config in Spaces
+        env:
+          SPACES_KEY: ${{ secrets.SPACES_KEY }}
+          SPACES_SECRET: ${{ secrets.SPACES_SECRET }}
+          SPACES_REGION: ${{ vars.SPACES_REGION || 'sfo3' }}
+          SPACES_BUCKET: ${{ vars.SPACES_BUCKET || 'publicassetsdata' }}
+          SPACES_PREFIX: ${{ vars.SPACES_PREFIX || 'appy' }}
+          CONFIG_FILE: ${{ inputs.config_file }}
+          PRIORITY: ${{ inputs.rates_api_priority }}
+          FULL_MIRROR: ${{ inputs.switch_full_bullions_base }}
+        run: |
+          EXTRA=""
+          if [ "$FULL_MIRROR" = "true" ]; then
+            EXTRA="--switch-bullions-base"
+          fi
+          python3 update_remote_config.py --config-file "$CONFIG_FILE" --priority "$PRIORITY" $EXTRA
