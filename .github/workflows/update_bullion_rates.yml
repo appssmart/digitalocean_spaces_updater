@@ -2,8 +2,7 @@ name: Update Bullion Rates & Mirror to DigitalOcean Spaces
 
 on:
   schedule:
-    # Runs every 30 minutes (~1,440 min/month — fits inside GitHub's 2,000 free private minutes).
-    # If your repo is Public (unlimited free Linux minutes), you may change this to "*/15 * * * *".
+    # Runs every 5 minutes (requires Public GitHub repo for unlimited free minutes).
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
