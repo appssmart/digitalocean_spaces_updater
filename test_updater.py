@@ -287,6 +287,49 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(health["status"], "ok")
         self.assertEqual(health["india_24k_10g"], 126660.0)
 
+    def test_synthetic_currency_history_and_true_inverse_pct(self):
+        from update_bullion_rates import build_all_synthetic_currency_pages
+
+        # USD/INR rose +10% (100 -> 110); true inverse INR/USD fell (1/110 - 1/100)/(1/100) = -9.09%
+        pages = build_all_synthetic_currency_pages(
+            {"USD": 110.0},
+            history_anchors={"USD": [("Yesterday", 100.0, 10.0), ("1 year ago", 100.0, 10.0)]},
+        )
+        self.assertIn("usd-inr", pages)
+        self.assertIn("inr-usd", pages)
+        self.assertIn("+10.00%", pages["usd-inr"])
+        self.assertIn('<table class="bu-tab">', pages["usd-inr"])
+        self.assertIn("-9.09%", pages["inr-usd"])
+        self.assertNotIn("-10.00%", pages["inr-usd"])
+
+    def test_zero_pct_renders_neutral_arrow(self):
+        from update_bullion_rates import build_all_synthetic_currency_pages
+
+        pages = build_all_synthetic_currency_pages(
+            {"USD": 90.0},
+            history_anchors={"USD": [("Yesterday", 90.0, 0.0), ("1 year ago", 90.0, 0.0)]},
+        )
+        self.assertIn('class="neutral"', pages["usd-inr"])
+        self.assertIn("— 0.0000 (0.00%)", pages["usd-inr"])
+        self.assertNotIn("▲ +0.00%", pages["usd-inr"])
+
+    def test_state_payload_uses_health_updated_at_utc(self):
+        health = build_health_report(
+            status="ok",
+            primary_source="bullions.co.in",
+            now_iso="2026-12-01T12:00:00Z",
+            duration_sec=1.0,
+            live_rates={"gold": {"rows": [{"k": "24K", "p": [12600, 126000]}]}},
+            locations_bundle={"total_slugs": 0, "fresh_count": 0, "synthesized_count": 0, "carried_over_count": 0},
+            currency_count=0,
+            errors=[],
+        )
+        payload = json.dumps(
+            {"updated_at": health["updated_at_utc"], "hashes": {"live_rates.json": "abc"}},
+            separators=(",", ":"),
+        )
+        self.assertIn('"updated_at":"2026-12-01T12:00:00Z"', payload)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -831,6 +831,67 @@ def fetch_frankfurter_v2_rates(frankfurter_url: str) -> dict[str, float] | None:
         return None
 
 
+def fetch_frankfurter_v2_history_anchors(
+    frankfurter_url: str, inr_per_unit: dict[str, float]
+) -> dict[str, list[tuple[str, float, float]]]:
+    """Fetch 7-day + 1-year filtered Frankfurter v2 quotes to populate real % changes & history tables."""
+    if not inr_per_unit:
+        return {}
+    base = frankfurter_url.rstrip("/")
+    quotes_list = ",".join(CURRENCY_CODES)
+    now_dt = datetime.now(timezone.utc)
+    from_1y = datetime.fromtimestamp(now_dt.timestamp() - 372 * 86400, tz=timezone.utc).strftime("%Y-%m-%d")
+    url = f"{base}?base=INR&from={from_1y}&quotes={quotes_list}"
+    try:
+        raw = fetch_http_text(url, timeout=15, retries=1)
+        arr = json.loads(raw)
+        if not isinstance(arr, list):
+            return {}
+    except Exception:
+        return {}
+
+    by_quote: dict[str, list[tuple[str, float]]] = {}
+    for item in arr:
+        if not isinstance(item, dict):
+            continue
+        q = str(item.get("quote", "")).strip().upper()
+        d = str(item.get("date", "")).strip()
+        val = parse_clean_double(item.get("rate"))
+        if q and d and val > 0:
+            by_quote.setdefault(q, []).append((d, 1.0 / val))
+
+    anchors_out: dict[str, list[tuple[str, float, float]]] = {}
+    targets = (
+        ("Yesterday", 1),
+        ("1 week ago", 7),
+        ("1 month ago", 30),
+        ("6 months ago", 180),
+        ("1 year ago", 365),
+    )
+    for code, series in by_quote.items():
+        series.sort(key=lambda x: x[0])
+        current_rate = inr_per_unit.get(code, series[-1][1])
+        if current_rate <= 0:
+            continue
+        rows: list[tuple[str, float, float]] = []
+        for label, days_ago in targets:
+            target_date = datetime.fromtimestamp(
+                now_dt.timestamp() - days_ago * 86400, tz=timezone.utc
+            ).strftime("%Y-%m-%d")
+            best_rate = series[0][1]
+            for d, r in series:
+                if d <= target_date:
+                    best_rate = r
+                else:
+                    break
+            if label == "Yesterday" and len(series) >= 2:
+                best_rate = series[-2][1]
+            pct = ((current_rate - best_rate) / best_rate) * 100.0 if best_rate > 0 else 0.0
+            rows.append((label, best_rate, pct))
+        anchors_out[code] = rows
+    return anchors_out
+
+
 def parse_yahoo_chart_json(raw: str, title: str, cur: str) -> dict | None:
     """Parse Yahoo Finance v8 chart JSON into an ExchangeTicker dict."""
     try:
@@ -1408,7 +1469,10 @@ def _format_fx_value(val: float, target_code: str) -> str:
 
 
 def build_synthetic_currency_html(
-    pair_slug: str, rate: float, stamp_str: str
+    pair_slug: str,
+    rate: float,
+    stamp_str: str,
+    history_rows: list[tuple[str, float, float]] | None = None,
 ) -> str | None:
     """Build lightweight HTML matching CurrencyPageParser & ForexRateFetcher regexes."""
     if rate <= 0 or "-" not in pair_slug:
@@ -1422,18 +1486,58 @@ def build_synthetic_currency_html(
         f"<div><small>{m} {from_code}</small><b>{_format_fx_value(rate * m, to_code)}</b></div>"
         for m in (1, 10, 100, 1000, 10000)
     )
+    daily_pct = 0.0
+    daily_amt = 0.0
+    table_rows_html = ""
+    if history_rows:
+        for label, hist_rate, pct in history_rows:
+            if label == "Yesterday":
+                daily_pct = pct
+                daily_amt = rate - hist_rate
+            else:
+                if abs(pct) < 0.005:
+                    cls = "neutral"
+                    sign = ""
+                elif pct > 0:
+                    cls = "up"
+                    sign = "+"
+                else:
+                    cls = "dn"
+                    sign = ""
+                table_rows_html += (
+                    f"<tr><td>{label}</td>"
+                    f"<td>{_format_fx_value(hist_rate, to_code)}</td>"
+                    f'<td class="{cls}">{sign}{pct:.2f}%</td></tr>'
+                )
+    if abs(daily_pct) < 0.005:
+        cls_day = "neutral"
+        arrow = "— "
+        sign_pct = ""
+    elif daily_pct > 0:
+        cls_day = "up"
+        arrow = "▲ +"
+        sign_pct = "+"
+    else:
+        cls_day = "dn"
+        arrow = "▼ "
+        sign_pct = ""
+    history_table = f'<table class="bu-tab"><tbody>{table_rows_html}</tbody></table>' if table_rows_html else ""
     return (
         "<!doctype html><html><body>"
         f"<h1>{from_code} to {to_code} Exchange Rate</h1>"
         f"<p>Updated {stamp_str}</p>"
         f'<div class="mono">1 {from_code} = {formatted} {to_code}</div>'
-        '<p class="up">▲ +0.00 (+0.00%) since yesterday</p>'
+        f'<p class="{cls_day}">{arrow}{daily_amt:.4f} ({sign_pct}{daily_pct:.2f}%) since yesterday</p>'
         f'<div class="bu-fx">{ladder_html}</div>'
+        f"{history_table}"
         "</body></html>"
     )
 
 
-def build_all_synthetic_currency_pages(inr_per_unit: dict[str, float]) -> dict[str, str]:
+def build_all_synthetic_currency_pages(
+    inr_per_unit: dict[str, float],
+    history_anchors: dict[str, list[tuple[str, float, float]]] | None = None,
+) -> dict[str, str]:
     """Generate all 58 bidirectional currency HTML pages directly from Frankfurter v2."""
     if not inr_per_unit:
         return {}
@@ -1444,8 +1548,17 @@ def build_all_synthetic_currency_pages(inr_per_unit: dict[str, float]) -> dict[s
         if inr_val <= 0:
             continue
         low = code.lower()
-        to_inr = build_synthetic_currency_html(f"{low}-inr", inr_val, stamp_str)
-        from_inr = build_synthetic_currency_html(f"inr-{low}", 1.0 / inr_val, stamp_str)
+        code_rows = (history_anchors or {}).get(code.upper())
+        inv_now = 1.0 / inr_val
+        inv_rows: list[tuple[str, float, float]] | None = None
+        if code_rows:
+            inv_rows = []
+            for lbl, hr, _pct in code_rows:
+                inv_hr = (1.0 / hr) if hr > 0 else 0.0
+                inv_pct = ((inv_now - inv_hr) / inv_hr) * 100.0 if inv_hr > 0 else 0.0
+                inv_rows.append((lbl, inv_hr, inv_pct))
+        to_inr = build_synthetic_currency_html(f"{low}-inr", inr_val, stamp_str, code_rows)
+        from_inr = build_synthetic_currency_html(f"inr-{low}", 1.0 / inr_val, stamp_str, inv_rows)
         if to_inr:
             pages[f"{low}-inr"] = to_inr
         if from_inr:
@@ -1671,7 +1784,9 @@ def spaces_get_bytes(
 
 def _fetch_previous_public_json(cdn_url: str) -> dict | None:
     try:
-        raw = fetch_http_text(cdn_url, timeout=10, retries=0)
+        sep = "&" if "?" in cdn_url else "?"
+        busted_url = f"{cdn_url}{sep}_cb={int(time.time())}"
+        raw = fetch_http_text(busted_url, timeout=10, retries=0)
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else None
     except Exception:
@@ -1879,7 +1994,8 @@ def collect_all_market_data(
 
     currency_pages: dict[str, str] = {}
     if currencies_mode == "frankfurter":
-        currency_pages = build_all_synthetic_currency_pages(inr_per_unit or {})
+        history_anchors = fetch_frankfurter_v2_history_anchors(frankfurter_url, inr_per_unit or {})
+        currency_pages = build_all_synthetic_currency_pages(inr_per_unit or {}, history_anchors)
     elif currencies_mode == "bullions":
         pairs = get_all_currency_pair_slugs()
         with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
@@ -1976,6 +2092,11 @@ def main() -> int:
         type=int,
         default=8,
         help="Concurrent workers for fetches and Spaces uploads (default: 8).",
+    )
+    parser.add_argument(
+        "--force-upload-all",
+        action="store_true",
+        help="Upload all per-location and per-currency objects even if their SHA-256 hash matches publish_state.json.",
     )
     args = parser.parse_args()
 
@@ -2160,6 +2281,37 @@ def main() -> int:
             )
         )
 
+    state_key = build_object_key(prefix, "publish_state.json")
+    prev_state: dict[str, str] = {}
+    if not args.force_upload_all:
+        raw_state = _fetch_previous_public_json(f"{cdn_base}/{state_key}")
+        if isinstance(raw_state, dict) and isinstance(raw_state.get("hashes"), dict):
+            prev_state = {str(k): str(v) for k, v in raw_state["hashes"].items()}
+
+    core_always_upload = {
+        rates_key,
+        build_object_key(prefix, "bullions/"),
+        health_key,
+        locations_key,
+        summary_key,
+    }
+    new_hashes: dict[str, str] = {}
+    filtered_jobs: list[tuple[str, bytes, str, str]] = []
+    skipped_unchanged = 0
+    for key, body, ctype, cc in upload_jobs:
+        digest = hashlib.sha256(body).hexdigest()
+        new_hashes[key] = digest
+        if not args.force_upload_all and key not in core_always_upload and prev_state.get(key) == digest:
+            skipped_unchanged += 1
+            continue
+        filtered_jobs.append((key, body, ctype, cc))
+
+    state_payload = json.dumps(
+        {"updated_at": health["updated_at_utc"], "hashes": new_hashes},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    filtered_jobs.append((state_key, state_payload, "application/json; charset=utf-8", CACHE_CONTROL_HEALTH))
+
     uploaded = 0
     with ThreadPoolExecutor(max_workers=max(1, args.max_workers)) as pool:
         futures = [
@@ -2174,14 +2326,14 @@ def main() -> int:
                 content_type=ctype,
                 cache_control=cc,
             )
-            for key, body, ctype, cc in upload_jobs
+            for key, body, ctype, cc in filtered_jobs
         ]
         for fut in as_completed(futures):
             fut.result()
             uploaded += 1
 
     print(
-        f"[OK] Uploaded {uploaded} objects to {cdn_base}/{prefix}/ "
+        f"[OK] Uploaded {uploaded} objects (skipped {skipped_unchanged} unchanged) to {cdn_base}/{prefix}/ "
         f"(source={health['primary_source']}, rates={len(rates_bytes):,}B, "
         f"summary={len(summary_bytes or b''):,}B, locations={locations_bundle['total_slugs'] if locations_bundle else 0}, "
         f"currencies={len(currency_pages)}, time={health['duration_sec']}s)"
