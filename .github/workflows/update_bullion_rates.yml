@@ -1,0 +1,67 @@
+name: Update Bullion Rates & Mirror to DigitalOcean Spaces
+
+on:
+  schedule:
+    # Runs every 30 minutes (~1,440 min/month — fits inside GitHub's 2,000 free private minutes).
+    # If your repo is Public (unlimited free Linux minutes), you may change this to "*/15 * * * *".
+    - cron: "0,30 * * * *"
+  workflow_dispatch:
+    inputs:
+      rates_only:
+        description: "Update only main India live_rates.json (quick test run)"
+        required: false
+        default: false
+        type: boolean
+      currencies_mode:
+        description: "How to generate 58 FX mirror pages (frankfurter = zero scraping, instant)"
+        required: false
+        default: "frankfurter"
+        type: choice
+        options:
+          - frankfurter
+          - bullions
+          - none
+
+concurrency:
+  group: bullion-spaces-updater
+  cancel-in-progress: false
+
+jobs:
+  publish-rates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check required DigitalOcean Spaces secrets
+        env:
+          HAS_KEY: ${{ secrets.SPACES_KEY != '' }}
+          HAS_SECRET: ${{ secrets.SPACES_SECRET != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ] || [ "$HAS_SECRET" != "true" ]; then
+            echo "::error::Missing SPACES_KEY or SPACES_SECRET in GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch live rates, 76+ locations & FX pairs and upload to Spaces
+        env:
+          SPACES_KEY: ${{ secrets.SPACES_KEY }}
+          SPACES_SECRET: ${{ secrets.SPACES_SECRET }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          SPACES_REGION: ${{ vars.SPACES_REGION || 'sfo3' }}
+          SPACES_BUCKET: ${{ vars.SPACES_BUCKET || 'publicassetsdata' }}
+          SPACES_PREFIX: ${{ vars.SPACES_PREFIX || 'appy' }}
+          RATES_ONLY: ${{ inputs.rates_only }}
+          FX_MODE: ${{ inputs.currencies_mode || 'frankfurter' }}
+        run: |
+          FLAGS="--currencies-mode $FX_MODE"
+          if [ "$RATES_ONLY" = "true" ]; then
+            FLAGS="$FLAGS --rates-only"
+          fi
+          python3 update_bullion_rates.py $FLAGS
