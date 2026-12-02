@@ -1,9 +1,7 @@
 name: Update Bullion Rates & Mirror to DigitalOcean Spaces
 
 on:
-  schedule:
-    # Runs every 5 minutes (requires Public GitHub repo for unlimited free minutes).
-    - cron: "*/5 * * * *"
+  # Triggered every 5 minutes via cron-job.org workflow_dispatch to prevent GitHub schedule jitter.
   workflow_dispatch:
     inputs:
       rates_only:
@@ -53,6 +51,8 @@ jobs:
           SPACES_KEY: ${{ secrets.SPACES_KEY }}
           SPACES_SECRET: ${{ secrets.SPACES_SECRET }}
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          DO_API_TOKEN: ${{ secrets.DO_API_TOKEN }}
+          DO_CDN_ENDPOINT_ID: ${{ vars.DO_CDN_ENDPOINT_ID || secrets.DO_CDN_ENDPOINT_ID }}
           SPACES_REGION: ${{ vars.SPACES_REGION || 'sfo3' }}
           SPACES_BUCKET: ${{ vars.SPACES_BUCKET || 'publicassetsdata' }}
           SPACES_PREFIX: ${{ vars.SPACES_PREFIX || 'appy' }}
