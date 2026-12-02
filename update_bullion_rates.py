@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import hmac
@@ -41,8 +41,21 @@ DEFAULT_BULLIONS_BASE_URL = "https://bullions.co.in"
 DEFAULT_FRANKFURTER_V2_URL = "https://api.frankfurter.dev/v2/rates"
 DEFAULT_IBJA_URL = "https://ibjarates.com/"
 DEFAULT_YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
-CACHE_CONTROL_FEED = "public, max-age=300, stale-while-revalidate=600"
-CACHE_CONTROL_HEALTH = "public, max-age=60"
+CACHE_CONTROL_FEED = "public, max-age=60, must-revalidate"
+CACHE_CONTROL_HEALTH = "public, max-age=60, must-revalidate"
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _now_ist_stamp() -> str:
+    return datetime.now(IST_TZ).strftime("%d %b %Y, %H:%M IST")
+
+
+def _utc_iso_to_ist_string(now_iso: str) -> str:
+    try:
+        dt = datetime.strptime(now_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
+    except Exception:
+        return datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
 
 AED_USD_PEG = 3.6725
 SAR_USD_PEG = 3.75
@@ -1361,7 +1374,7 @@ def synthesize_location_snapshot(
     india_g24, _, _, _, india_sil, _ = _extract_snap_core_numbers(india_snap)
     india_pct = parse_clean_double((india_snap.get("gold") or {}).get("pct"))
     spread_info = (spreads or {}).get(slug) or {}
-    stamp_now = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+    stamp_now = _now_ist_stamp()
 
     if slug in COUNTRY_META:
         place, cur_code, cur_sym, cur_word, has_silver, is_dubai_scaled, default_mult = COUNTRY_META[slug]
@@ -1455,6 +1468,7 @@ def build_locations_summary_bundle(
         }
     return {
         "generated_at_utc": now_iso,
+        "generated_at_ist": _utc_iso_to_ist_string(now_iso),
         "source": source_label,
         "total_slugs": len(summary_locs),
         "locations": summary_locs,
@@ -1541,7 +1555,7 @@ def build_all_synthetic_currency_pages(
     """Generate all 58 bidirectional currency HTML pages directly from Frankfurter v2."""
     if not inr_per_unit:
         return {}
-    stamp_str = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M")
+    stamp_str = _now_ist_stamp()
     pages: dict[str, str] = {}
     for code in CURRENCY_CODES:
         inr_val = inr_per_unit.get(code.upper(), 0.0)
@@ -1793,6 +1807,68 @@ def _fetch_previous_public_json(cdn_url: str) -> dict | None:
         return None
 
 
+def _fetch_previous_json_prefer_origin(
+    *,
+    bucket: str,
+    region: str,
+    object_key: str,
+    cdn_base: str,
+    access_key: str = "",
+    secret_key: str = "",
+) -> dict | None:
+    """Read prior JSON directly from Spaces origin when credentials exist, else bust CDN."""
+    if access_key and secret_key:
+        try:
+            raw_bytes = spaces_get_bytes(
+                bucket=bucket,
+                region=region,
+                object_key=object_key,
+                access_key=access_key,
+                secret_key=secret_key,
+            )
+            if raw_bytes:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception:
+            pass
+    return _fetch_previous_public_json(f"{cdn_base.rstrip('/')}/{object_key}")
+
+
+def purge_do_cdn_cache(
+    *,
+    api_token: str,
+    endpoint_id: str,
+    files: list[str],
+) -> bool:
+    """Optional DigitalOcean CDN purge for instant global POP eviction when configured."""
+    token = (api_token or "").strip()
+    ep_id = (endpoint_id or "").strip()
+    if not token or not ep_id or not files:
+        return False
+    clean_files = [f.lstrip("/") for f in files if f and f.strip()]
+    if not clean_files:
+        return False
+    url = f"https://api.digitalocean.com/v2/cdn/endpoints/{urllib.parse.quote(ep_id)}/cache"
+    payload = json.dumps({"files": clean_files[:50]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "BullionSpacesUpdater/2.0",
+        },
+        method="DELETE",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return resp.status in (200, 202, 204)
+    except Exception as exc:
+        print(f"[WARN] DigitalOcean CDN purge skipped/failed: {exc}", file=sys.stderr)
+        return False
+
+
 def _fetch_single_location(
     slug: str, base_url: str, delay_sec: float = 0.0
 ) -> tuple[str, dict | None]:
@@ -1923,6 +1999,7 @@ def collect_all_market_data(
             )
 
     live_rates["generated_at_utc"] = now_iso
+    live_rates["generated_at_ist"] = _utc_iso_to_ist_string(now_iso)
     live_rates["source"] = primary_source
 
     locations_bundle: dict | None = None
@@ -1954,6 +2031,41 @@ def collect_all_market_data(
                     if snap is not None:
                         locations_map[slug] = snap
                         ok_count += 1
+
+            # Re-check India homepage after location scraping if >=8s elapsed so
+            # live_rates.json captures the latest 5-min upstream tick alongside cities.
+            if (time.monotonic() - started_at) >= 8.0:
+                try:
+                    refreshed_html = fetch_http_text(
+                        base_url.rstrip("/") + "/", timeout=12, retries=0
+                    )
+                    refreshed = parse_bullions_html(
+                        refreshed_html,
+                        default_slug="india",
+                        base_url=base_url,
+                        include_tickers_and_news=True,
+                    )
+                    ref_ok, _ = validate_rates_snapshot(refreshed)
+                    if ref_ok and refreshed is not None:
+                        ref_g24, _, _, _, _, _ = _extract_snap_core_numbers(refreshed)
+                        cur_g24, _, _, _, _, _ = _extract_snap_core_numbers(live_rates)
+                        if (refreshed.get("stamp") != live_rates.get("stamp")) or (
+                            abs(ref_g24 - cur_g24) >= 0.01
+                        ):
+                            refreshed["calibration"] = _compute_calibration(
+                                refreshed, inr_per_unit, ibja_rates, prev_rates
+                            )
+                            if yahoo_tickers:
+                                t_obj = refreshed.setdefault("tickers", {})
+                                for tk_key, tk_val in yahoo_tickers.items():
+                                    t_obj.setdefault(tk_key, tk_val)
+                            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            refreshed["generated_at_utc"] = now_iso
+                            refreshed["generated_at_ist"] = _utc_iso_to_ist_string(now_iso)
+                            refreshed["source"] = primary_source
+                            live_rates = refreshed
+                except Exception:
+                    pass
 
         india_g24, _, _, _, india_sil, _ = _extract_snap_core_numbers(live_rates)
         spreads = _compute_location_spreads(
@@ -2128,11 +2240,25 @@ def main() -> int:
     summary_key = build_object_key(prefix, "locations_summary.json")
     health_key = build_object_key(prefix, "health.json")
 
-    prev_rates = _fetch_previous_public_json(f"{cdn_base}/{rates_key}")
+    prev_rates = _fetch_previous_json_prefer_origin(
+        bucket=bucket,
+        region=region,
+        object_key=rates_key,
+        cdn_base=cdn_base,
+        access_key=access_key,
+        secret_key=secret_key,
+    )
     prev_locations = (
         None
         if args.rates_only
-        else _fetch_previous_public_json(f"{cdn_base}/{locations_key}")
+        else _fetch_previous_json_prefer_origin(
+            bucket=bucket,
+            region=region,
+            object_key=locations_key,
+            cdn_base=cdn_base,
+            access_key=access_key,
+            secret_key=secret_key,
+        )
     )
 
     try:
@@ -2284,7 +2410,14 @@ def main() -> int:
     state_key = build_object_key(prefix, "publish_state.json")
     prev_state: dict[str, str] = {}
     if not args.force_upload_all:
-        raw_state = _fetch_previous_public_json(f"{cdn_base}/{state_key}")
+        raw_state = _fetch_previous_json_prefer_origin(
+            bucket=bucket,
+            region=region,
+            object_key=state_key,
+            cdn_base=cdn_base,
+            access_key=access_key,
+            secret_key=secret_key,
+        )
         if isinstance(raw_state, dict) and isinstance(raw_state.get("hashes"), dict):
             prev_state = {str(k): str(v) for k, v in raw_state["hashes"].items()}
 
@@ -2338,6 +2471,25 @@ def main() -> int:
         f"summary={len(summary_bytes or b''):,}B, locations={locations_bundle['total_slugs'] if locations_bundle else 0}, "
         f"currencies={len(currency_pages)}, time={health['duration_sec']}s)"
     )
+
+    do_api_token = (os.getenv("DO_API_TOKEN") or "").strip()
+    do_cdn_endpoint_id = (os.getenv("DO_CDN_ENDPOINT_ID") or "").strip()
+    if do_api_token and do_cdn_endpoint_id:
+        purge_targets = [
+            rates_key,
+            build_object_key(prefix, "bullions/"),
+            summary_key,
+            locations_key,
+            health_key,
+            build_object_key(prefix, "bullions/location/delhi/"),
+            build_object_key(prefix, "bullions/currency/usd-inr/"),
+        ]
+        purged = purge_do_cdn_cache(
+            api_token=do_api_token,
+            endpoint_id=do_cdn_endpoint_id,
+            files=purge_targets,
+        )
+        print(f"[{'OK' if purged else 'WARN'}] DO CDN purge {'requested' if purged else 'failed'}")
 
     if not args.rates_only:
         mirror_ok, detail = verify_public_cdn_mirror(

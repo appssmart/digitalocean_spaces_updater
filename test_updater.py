@@ -330,6 +330,25 @@ class UpdaterTests(unittest.TestCase):
         )
         self.assertIn('"updated_at":"2026-12-01T12:00:00Z"', payload)
 
+    def test_cache_control_and_ist_timestamps(self):
+        from update_bullion_rates import (
+            CACHE_CONTROL_FEED,
+            CACHE_CONTROL_HEALTH,
+            purge_do_cdn_cache,
+        )
+
+        self.assertEqual(CACHE_CONTROL_FEED, "public, max-age=60, must-revalidate")
+        self.assertEqual(CACHE_CONTROL_HEALTH, "public, max-age=60, must-revalidate")
+        self.assertNotIn("stale-while-revalidate", CACHE_CONTROL_FEED)
+
+        summary = build_locations_summary_bundle({"locations": {}}, "bullions.co.in", "2026-12-02T04:45:00Z")
+        self.assertEqual(summary["generated_at_ist"], "2026-12-02 10:15:00 IST")
+
+        pages = build_all_synthetic_currency_pages({"USD": 92.25})
+        self.assertIn("IST</p>", pages["usd-inr"])
+
+        self.assertFalse(purge_do_cdn_cache(api_token="", endpoint_id="", files=["appy/live_rates.json"]))
+
 
 if __name__ == "__main__":
     unittest.main()
